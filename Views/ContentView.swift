@@ -191,6 +191,13 @@ struct ContentView: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .top) {
+                if store.hasUnreadableAccounts {
+                    Text("Some accounts could not be opened. Backups include only readable accounts.")
+                        .font(.footnote)
+                        .padding()
+                }
+            }
             .onChange(of: groups) { _, updated in
                 if let selectedGroup, !selectedGroup.isEmpty, !updated.contains(selectedGroup) {
                     self.selectedGroup = nil
@@ -218,6 +225,12 @@ struct ContentView: View {
                             }
                         }
                         Button("Encrypted backup and import") { showTransfer = true }
+                        if store.isCloudConfigured {
+                            Toggle("iCloud Sync", isOn: Binding(
+                                get: { store.isCloudSyncEnabled },
+                                set: { store.setCloudSyncEnabled($0) }
+                            ))
+                        }
                     } label: {
                         Image(systemName: "line.3.horizontal.decrease")
                     }

@@ -35,7 +35,13 @@ struct VaultTransferView: View {
         NavigationStack {
             Form {
                 Section("Export encrypted backup") {
-                    Text("The backup contains all accounts and groups. Save its backup key separately; the recovery key cannot open this file.")
+                    if store.hasUnreadableAccounts {
+                        Text("Some accounts could not be opened. Backups include only readable accounts.")
+                            .foregroundStyle(.secondary)
+                        Text("Save the backup key separately. The recovery key cannot open this file.")
+                    } else {
+                        Text("The backup contains all accounts and groups. Save its backup key separately; the recovery key cannot open this file.")
+                    }
                     if let export {
                         Text(export.key)
                             .font(.system(.body, design: .monospaced))

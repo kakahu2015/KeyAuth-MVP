@@ -91,7 +91,7 @@ final class AppLockManager: ObservableObject {
                 let recoveryKey = try await KeychainManager.shared
                     .readRecoveryKey(context: context)
 
-                if let recoveryKey,
+                if OTPStore.prefersCloudSync, let recoveryKey,
                    let snapshot = try? await RecoveryManager.shared
                     .fetchKeyring(recoveryKey: recoveryKey),
                    keys[currentVersion] == nil ||

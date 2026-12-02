@@ -2193,6 +2193,23 @@
         }
       }
     },
+    "iCloud Sync" : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud 同步"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "iCloud 同步"
+          }
+        }
+      }
+    },
     "If you lose all devices, this key is the only way to recover your codes." : {
       "localizations" : {
         "ar" : {
@@ -4802,6 +4819,22 @@
         }
       }
     },
+    "Save the backup key separately. The recovery key cannot open this file." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "请单独保存备份密钥。恢复密钥无法打开此文件。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "請另外保存備份金鑰。復原金鑰無法開啟此檔案。"
+          }
+        }
+      }
+    },
     "Saved locally; syncing with iCloud…" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -5059,6 +5092,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "搜尋帳號"
+          }
+        }
+      }
+    },
+    "Some accounts could not be opened. Backups include only readable accounts." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分账号无法解密。备份仅包含可以解密的账号。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "部分帳號無法解密。備份僅包含可以解密的帳號。"
           }
         }
       }

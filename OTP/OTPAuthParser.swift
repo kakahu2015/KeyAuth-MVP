@@ -60,11 +60,7 @@ enum OTPAuthParser {
             throw OTPAuthParserError.missingSecret
         }
 
-        guard let decodedPath = components.path.removingPercentEncoding else {
-            throw OTPAuthParserError.invalidURL
-        }
-
-        let rawLabel = decodedPath
+        let rawLabel = components.path
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 
         let labelParts = rawLabel.split(

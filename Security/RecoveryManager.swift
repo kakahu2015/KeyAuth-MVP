@@ -104,6 +104,15 @@ actor RecoveryManager {
             let snapshot = try await fetchKeyring(
                 recoveryKey: recoveryKey
             )
+            guard currentVersion >= snapshot.currentVersion,
+                  snapshot.keyData.allSatisfy({ version, data in
+                      guard let proposed = keys[version] else {
+                          return currentVersion == snapshot.currentVersion && version < currentVersion
+                      }
+                      return Self.data(from: proposed) == data
+                  }) else {
+                throw CloudKitManagerError.recoveryEnvelopeChanged
+            }
             previousEpoch = snapshot.epoch
             expectedEncryptedBlob = snapshot.encryptedBlob
         } catch RecoveryError.envelopeMissing {
@@ -149,6 +158,7 @@ actor RecoveryManager {
             updatedAt: .now
         )
 
+        try Task.checkCancellation()
         try await CloudKitManager.shared.saveRecoveryEnvelope(
             envelope,
             expectedEncryptedBlob: expectedEncryptedBlob

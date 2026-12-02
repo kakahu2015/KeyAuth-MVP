@@ -37,7 +37,9 @@ final class OTPStore: ObservableObject {
     @Published var lastError: String?
     @Published var isLoading = false
     @Published private(set) var isReady = false
+    @Published private(set) var isCloudConfigured = false
     @Published private(set) var isCloudSyncEnabled = false
+    @Published private(set) var hasUnreadableAccounts = false
     @Published private(set) var syncMessage: String?
     @Published private(set) var recoveryEnabled = false
 
@@ -61,6 +63,12 @@ final class OTPStore: ObservableObject {
     private var syncTask: Task<Void, Never>?
     private var syncID: UUID?
     private var syncRequested = false
+    private static let cloudSyncPreferenceKey = "KeyAuth.CloudSyncEnabled"
+    static var prefersCloudSync: Bool {
+        UserDefaults.standard.object(forKey: cloudSyncPreferenceKey) == nil ||
+            UserDefaults.standard.bool(forKey: cloudSyncPreferenceKey)
+    }
+
     private let deletedIDsKey = "KeyAuth.ConfirmedDeletedAccountIDs"
     private let cloudOwnerKey = "KeyAuth.CloudOwner.v1"
     private var deletedIDs = Set(
@@ -84,8 +92,25 @@ final class OTPStore: ObservableObject {
         recoveryEnabled = false
         accounts = []
         cloudOwner = UserDefaults.standard.string(forKey: cloudOwnerKey)
-        isCloudSyncEnabled = await CloudKitManager.shared.isConfigured
+        hasUnreadableAccounts = false
+        isCloudConfigured = await CloudKitManager.shared.isConfigured
+        isCloudSyncEnabled = isCloudConfigured && Self.prefersCloudSync
         isLoading = false
+    }
+
+    func setCloudSyncEnabled(_ enabled: Bool) {
+        guard isCloudConfigured, enabled != isCloudSyncEnabled else { return }
+        UserDefaults.standard.set(enabled, forKey: Self.cloudSyncPreferenceKey)
+        isCloudSyncEnabled = enabled
+        if enabled {
+            startPendingUploads()
+        } else {
+            syncTask?.cancel()
+            syncRequested = false
+            conflictingAccountID = nil
+            conflictRemoteMissing = false
+            syncMessage = nil
+        }
     }
 
     @discardableResult
@@ -110,10 +135,11 @@ final class OTPStore: ObservableObject {
                 throw OTPStoreError.masterKeyUnavailable
             }
 
-            let localEncrypted = try LocalEncryptedStore.shared.fetchAll()
-            let uniqueEncrypted = try removeExactDuplicates(
-                from: localEncrypted
-            )
+            let pendingDeletes = (try? pendingCloudDeletionIDs()) ?? []
+            let localEncrypted = try LocalEncryptedStore.shared.fetchAll().filter {
+                !pendingDeletes.contains($0.id) && !deletedIDs.contains($0.id.uuidString)
+            }
+            let uniqueEncrypted = try removeExactDuplicates(from: localEncrypted)
             try installLocalAccounts(uniqueEncrypted)
             isReady = true
             isLoading = false
@@ -141,6 +167,7 @@ final class OTPStore: ObservableObject {
         recoveryKey = nil
         recoveryEnabled = false
         accounts = []
+        hasUnreadableAccounts = false
         isReady = false
         isLoading = false
         syncMessage = nil
@@ -177,7 +204,11 @@ final class OTPStore: ObservableObject {
             var confirmed = Dictionary(uniqueKeysWithValues: remote.map { ($0.id, $0) })
             try Task.checkCancellation()
             let local = try LocalEncryptedStore.shared.fetchAll()
+            let pendingDeletes = try pendingCloudDeletionIDs()
             for item in local {
+                guard !pendingDeletes.contains(item.id), !deletedIDs.contains(item.id.uuidString) else {
+                    continue
+                }
                 if let queried = confirmed[item.id],
                    queried.cloudChangeTag == item.cloudChangeTag,
                    queried.encryptedBlob == item.encryptedBlob { continue }
@@ -226,24 +257,39 @@ final class OTPStore: ObservableObject {
         try saveEncryptedAccount(item)
     }
 
-    private func deleteEncryptedAccount(id: UUID) throws {
-        try LocalEncryptedStore.shared.delete(id: id)
+    private func pendingCloudDeletionIDs() throws -> Set<UUID> {
+        let queue = PendingCloudDeletes.shared
+        var ids = Set(try queue.fetch(owner: PendingCloudUploads.unassignedOwner))
+        if let cloudOwner {
+            ids.formUnion(try queue.fetch(owner: cloudOwner))
+        }
+        return ids
+    }
 
-        if isCloudSyncEnabled {
+    private func deleteEncryptedAccount(id: UUID) throws {
+        if isCloudConfigured {
             let owner = cloudOwner ?? PendingCloudUploads.unassignedOwner
-            try PendingCloudUploads.shared.remove(id: id, owner: owner)
             try PendingCloudDeletes.shared.add(id: id, owner: owner)
         }
+        deletedIDs.insert(id.uuidString)
+        UserDefaults.standard.set(Array(deletedIDs), forKey: deletedIDsKey)
+        accounts.removeAll { $0.id == id }
+        if conflictingAccountID == id { conflictingAccountID = nil }
+        try LocalEncryptedStore.shared.delete(id: id)
     }
 
     private func replaceAccounts(
         with encrypted: [EncryptedOTPAccount]
-    ) throws {
+    ) {
         var decoded: [DecryptedAccount] = []
+        var skipped = false
         decoded.reserveCapacity(encrypted.count)
 
         for item in encrypted where !deletedIDs.contains(item.id.uuidString) {
-            let record = try decryptRecord(for: item)
+            guard let record = try? decryptRecord(for: item) else {
+                skipped = true
+                continue
+            }
             decoded.append(DecryptedAccount(
                 id: item.id,
                 payload: record.otp,
@@ -252,6 +298,7 @@ final class OTPStore: ObservableObject {
             ))
         }
 
+        hasUnreadableAccounts = skipped
         accounts = decoded.sorted {
             $0.payload.displayTitle.localizedCaseInsensitiveCompare(
                 $1.payload.displayTitle
@@ -281,12 +328,16 @@ final class OTPStore: ObservableObject {
     private func removeExactDuplicates(
         from encrypted: [EncryptedOTPAccount]
     ) throws -> [EncryptedOTPAccount] {
+        var unreadable: [EncryptedOTPAccount] = []
         var decoded: [(item: EncryptedOTPAccount, record: EncryptedOTPRecordPayload)] = []
         decoded.reserveCapacity(encrypted.count)
 
         for item in encrypted {
-            let record = try decryptRecord(for: item)
-            decoded.append((item, record))
+            if let record = try? decryptRecord(for: item) {
+                decoded.append((item, record))
+            } else {
+                unreadable.append(item)
+            }
         }
 
         decoded.sort {
@@ -313,7 +364,7 @@ final class OTPStore: ObservableObject {
             unique.append(item)
         }
 
-        return unique
+        return unique + unreadable
     }
 
     @discardableResult
@@ -429,14 +480,8 @@ final class OTPStore: ObservableObject {
 
         do {
             guard isReady, masterKey != nil else { throw OTPStoreError.masterKeyUnavailable }
-            // Remove locally first. The cloud delete is queued and retried in
-            // the background, so a network outage cannot block the vault.
             for id in ids {
                 try deleteEncryptedAccount(id: id)
-                deletedIDs.insert(id.uuidString)
-                UserDefaults.standard.set(Array(deletedIDs), forKey: deletedIDsKey)
-                accounts.removeAll { $0.id == id }
-                if conflictingAccountID == id { conflictingAccountID = nil }
             }
             startPendingUploads()
             return true
@@ -467,7 +512,7 @@ final class OTPStore: ObservableObject {
         let existing = try LocalEncryptedStore.shared.fetchAll()
         let merged = existing + additions
         try LocalEncryptedStore.shared.replaceAll(merged)
-        try replaceAccounts(with: merged)
+        replaceAccounts(with: merged)
         if isCloudSyncEnabled {
             let owner = cloudOwner ?? PendingCloudUploads.unassignedOwner
             do { try PendingCloudUploads.shared.save(additions, owner: owner) }
@@ -601,7 +646,7 @@ final class OTPStore: ObservableObject {
             await KeychainManager.shared.commitRotation(version: newVersion)
 
             guard vaultSessionID == session, isReady else { throw CancellationError() }
-            try replaceAccounts(with: LocalEncryptedStore.shared.fetchAll())
+            replaceAccounts(with: try LocalEncryptedStore.shared.fetchAll())
             startPendingUploads()
             return true
         } catch {
@@ -628,7 +673,10 @@ final class OTPStore: ObservableObject {
         current.reserveCapacity(visible.count)
 
         for item in visible {
-            let record = try decryptRecord(for: item)
+            guard let record = try? decryptRecord(for: item) else {
+                current.append(item)
+                continue
+            }
             guard item.version != EncryptedOTPAccount.currentVersion ||
                     item.keyVersion != currentKeyVersion
             else {
@@ -651,12 +699,13 @@ final class OTPStore: ObservableObject {
         }
 
         try LocalEncryptedStore.shared.replaceAll(current)
-        try replaceAccounts(with: current)
+        replaceAccounts(with: current)
     }
 
     private func queueUpload(_ item: EncryptedOTPAccount) throws {
         let owner = cloudOwner ?? PendingCloudUploads.unassignedOwner
-        try PendingCloudDeletes.shared.remove(id: item.id, owner: owner)
+        guard !deletedIDs.contains(item.id.uuidString),
+              try !pendingCloudDeletionIDs().contains(item.id) else { return }
         try PendingCloudUploads.shared.save(item, owner: owner)
     }
 
@@ -738,16 +787,15 @@ final class OTPStore: ObservableObject {
         }
     }
 
-    private func upgradePendingUploads(owner: String) throws {
+    private func upgradePendingUploads(owner: String, excluding deleted: Set<UUID>) throws {
         guard let currentKey = masterKey else {
             throw OTPStoreError.masterKeyUnavailable
         }
 
         let pending = try PendingCloudUploads.shared.fetch(owner: owner)
 
-        for item in pending where
-            item.version != EncryptedOTPAccount.currentVersion ||
-                item.keyVersion != currentKeyVersion {
+        for item in pending where !deleted.contains(item.id) &&
+            (item.version != EncryptedOTPAccount.currentVersion || item.keyVersion != currentKeyVersion) {
             let record = try decryptRecord(for: item)
             let migrated = try encryptRecord(
                 record,
@@ -780,17 +828,19 @@ final class OTPStore: ObservableObject {
             where item.needsUpload && !deletedIDs.contains(item.id.uuidString) {
             try queueUpload(item)
         }
+        let pendingDeletionIDs = try pendingCloudDeletionIDs()
         let remoteIDs = Set(initialCloud.accounts.map(\.id))
         if initialCloud.isAuthoritative,
            let legacy = try LocalEncryptedStore.shared.fetchAll().first(where: {
                $0.cloudChangeTag == nil && !$0.canCreateCloudRecord &&
-               !remoteIDs.contains($0.id) && !deletedIDs.contains($0.id.uuidString)
+               !remoteIDs.contains($0.id) && !pendingDeletionIDs.contains($0.id) &&
+               !deletedIDs.contains($0.id.uuidString)
            }) {
             conflictingAccountID = legacy.id
             conflictRemoteMissing = true
             throw CloudKitManagerError.accountChanged(legacy.id)
         }
-        try upgradePendingUploads(owner: owner)
+        try upgradePendingUploads(owner: owner, excluding: pendingDeletionIDs)
         try await flushPendingChanges(owner: owner)
 
         let latestCloud = try await fetchRemoteAccounts()
@@ -849,7 +899,7 @@ final class OTPStore: ObservableObject {
         pendingDeletes: Set<UUID>
     ) async throws {
         // Only a trusted complete CloudKit result can authorize key cleanup.
-        guard remoteIsAuthoritative else {
+        guard remoteIsAuthoritative, !hasUnreadableAccounts else {
             return
         }
 
@@ -921,10 +971,15 @@ final class OTPStore: ObservableObject {
 
             let deleted = Set(pendingDeletes)
             for id in pendingDeletes {
+                try Task.checkCancellation()
                 try await CloudKitManager.shared.delete(id: id)
                 try Task.checkCancellation()
-                try PendingCloudDeletes.shared.remove(id: id, owner: owner)
+                try LocalEncryptedStore.shared.delete(id: id)
                 try PendingCloudUploads.shared.remove(id: id, owner: owner)
+                deletedIDs.insert(id.uuidString)
+                UserDefaults.standard.set(Array(deletedIDs), forKey: deletedIDsKey)
+                accounts.removeAll { $0.id == id }
+                try PendingCloudDeletes.shared.remove(id: id, owner: owner)
             }
 
             for item in pendingUploads where !deleted.contains(item.id) {
@@ -1010,7 +1065,7 @@ final class OTPStore: ObservableObject {
             let session = vaultSessionID
             let expected = try LocalEncryptedStore.shared.fetchAll().first { $0.id == id }
             let remote = try await CloudKitManager.shared.fetch(id: id)
-            guard vaultSessionID == session, isReady, masterKey != nil,
+            guard vaultSessionID == session, isCloudSyncEnabled, isReady, masterKey != nil,
                   let current = try LocalEncryptedStore.shared.fetchAll().first(where: { $0.id == id }),
                   current.encryptedBlob == expected?.encryptedBlob else { return }
             if keepLocal {
@@ -1034,7 +1089,7 @@ final class OTPStore: ObservableObject {
             UserDefaults.standard.set(Array(deletedIDs), forKey: deletedIDsKey)
             conflictingAccountID = nil
             conflictRemoteMissing = false
-            try replaceAccounts(with: LocalEncryptedStore.shared.fetchAll())
+            replaceAccounts(with: try LocalEncryptedStore.shared.fetchAll())
             startPendingUploads()
         } catch {
             lastError = error.localizedDescription
@@ -1055,14 +1110,14 @@ final class OTPStore: ObservableObject {
             var failed = false
             do {
                 try await synchronizeCloud()
-            } catch is CancellationError {
-                return
             } catch {
                 guard syncID == id else { return }
-                failed = true
-                syncMessage = String(
-                    localized: "Your data is available on this device, but iCloud has not synced yet. Tap to retry."
-                )
+                failed = !Task.isCancelled && !(error is CancellationError)
+                if failed {
+                    syncMessage = String(
+                        localized: "Your data is available on this device, but iCloud has not synced yet. Tap to retry."
+                    )
+                }
             }
             guard syncID == id else { return }
             syncID = nil
